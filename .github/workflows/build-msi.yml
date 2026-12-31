@@ -1,0 +1,162 @@
+name: Build Windows MSI
+
+on:
+  workflow_dispatch:
+    inputs:
+      software_id:
+        description: "软件 ID（必填，用于包标识、升级码与 Release 命名）"
+        required: true
+        type: string
+      software_name:
+        description: "软件名称（必填，支持中文，用于窗口标题与安装展示名）"
+        required: true
+        type: string
+      target_url:
+        description: "业务访问 URL（必填，如 https://vip.gzwmdy.cn/#/login/xxxx）"
+        required: true
+        type: string
+      version:
+        description: "版本号（可选，自动规范为 major.minor.patch，如 V1.0 -> 1.0.0）"
+        required: false
+        default: "1.0.0"
+        type: string
+      publisher:
+        description: "发布者 / 著作权人（可选，写入 MSI 安装包属性）"
+        required: false
+        default: "gzwmdy"
+        type: string
+      callback_url:
+        description: "回调后端地址（可选，构建成功或失败后均会 POST 通知）"
+        required: false
+        default: ""
+        type: string
+      icon_url:
+        description: "自定义图标 URL（可选，支持 .ico 或 .png）"
+        required: false
+        default: ""
+        type: string
+      window_width:
+        description: "默认窗口宽度（像素）"
+        required: false
+        default: "1280"
+        type: string
+      window_height:
+        description: "默认窗口高度（像素）"
+        required: false
+        default: "800"
+        type: string
+      hide_menu:
+        description: "是否隐藏原生菜单栏（true/false）"
+        required: false
+        default: "true"
+        type: string
+      user_agent:
+        description: "自定义 User-Agent（可选）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-msi-${{ inputs.software_id }}
+  cancel-in-progress: true
+
+jobs:
+  build-msi:
+    name: Build MSI (${{ inputs.software_id }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: template/package-lock.json
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "template/src-tauri -> target"
+          shared-key: "pake-win-msi-v1"
+
+      - name: Install template CLI dependencies
+        working-directory: template
+        run: npm ci
+
+      - name: Prepare Tauri configuration and icon
+        env:
+          INPUT_SOFTWARE_ID: ${{ inputs.software_id }}
+          INPUT_SOFTWARE_NAME: ${{ inputs.software_name }}
+          INPUT_TARGET_URL: ${{ inputs.target_url }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISHER: ${{ inputs.publisher }}
+          INPUT_CALLBACK_URL: ${{ inputs.callback_url }}
+          INPUT_ICON_URL: ${{ inputs.icon_url }}
+          INPUT_WINDOW_WIDTH: ${{ inputs.window_width }}
+          INPUT_WINDOW_HEIGHT: ${{ inputs.window_height }}
+          INPUT_HIDE_MENU: ${{ inputs.hide_menu }}
+          INPUT_USER_AGENT: ${{ inputs.user_agent }}
+        run: node scripts/prepare-config.mjs
+
+      - name: Build Windows MSI installer
+        working-directory: template
+        run: npx tauri build --bundles msi
+
+      - name: Collect MSI artifact metadata
+        id: collect
+        run: node scripts/collect-msi.mjs
+
+      - name: Publish MSI to GitHub Release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: node scripts/publish-release.mjs
+
+      - name: Upload workflow summary
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path "dist/release-info.json") {
+            $meta = Get-Content ".build-meta.json" -Raw | ConvertFrom-Json
+            $rel = Get-Content "dist/release-info.json" -Raw | ConvertFrom-Json
+            @(
+              "## Windows MSI 打包完成",
+              "",
+              "- **软件 ID**: ``$($meta.software_id)``",
+              "- **软件名称**: $($meta.software_name)",
+              "- **版本号**: ``$($meta.version)``",
+              "- **发布者**: $($meta.publisher)",
+              "- **文件**: ``$($rel.file_name)`` ($([math]::Round($rel.file_size / 1MB, 2)) MB)",
+              "- **SHA256**: ``$($meta.sha256)``",
+              "- **Release**: [$($rel.release_tag)]($($rel.release_url))",
+              "- **下载地址**: $($rel.download_url)",
+              "- **私有仓库 API 下载地址**: ``$($rel.asset_api_url)``"
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          } else {
+            "## Windows MSI 打包失败`n`n请查看上方步骤日志排查原因。" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+
+      - name: Notify backend callback
+        if: always() && inputs.callback_url != ''
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
+          BUILD_STATUS: ${{ steps.release.outcome }}
+          INPUT_SOFTWARE_ID: ${{ inputs.software_id }}
+          INPUT_SOFTWARE_NAME: ${{ inputs.software_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: node scripts/notify-callback.mjs

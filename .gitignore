@@ -1,0 +1,18 @@
+# Dependencies
+template/node_modules/
+node_modules/
+
+# Rust / Tauri build artifacts
+template/src-tauri/target/
+template/src-tauri/gen/
+
+# Generated per-build outputs
+dist/
+.build-meta.json
+template/src-tauri/icons/custom.*
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

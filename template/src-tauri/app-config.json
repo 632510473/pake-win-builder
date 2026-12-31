@@ -1,0 +1,9 @@
+{
+  "title": "Pake Windows 应用",
+  "url": "https://example.com",
+  "width": 1280,
+  "height": 800,
+  "resizable": true,
+  "hide_menu": true,
+  "user_agent": ""
+}
