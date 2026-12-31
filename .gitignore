@@ -7,8 +7,8 @@ template/src-tauri/target/
 template/src-tauri/gen/
 
 # Generated per-build outputs
-dist/
-.build-meta.json
+/dist/
+/.build-meta.json
 template/src-tauri/icons/custom.*
 
 # OS / IDE
