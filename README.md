@@ -169,15 +169,15 @@ X-Pake-Signature: sha256=<HMAC_SHA256(timestamp + "." + raw_body, CALLBACK_SECRE
 
 ---
 
-## 三、后端下载 Release 产物并转存七牛云（实测 4 并发 `Range` 提速近 4 倍）
+## 三、后端拉回 Release 产物并存本机磁盘（省七牛云费用）
 
 当仓库保持 **Public** 时，`download_url` 可直接匿名下载；但国内服务器直连 `github.com` 极易卡死（实测 `0 KB/s`），单线程拉 `release-assets.githubusercontent.com` 也只有约 `25~36 KB/s`。
-**推荐做法（公私仓库通吃、零代理、零额外依赖）**：
+**推荐做法（公私仓库通吃、零代理、零七牛云费用）**：
 1. 先用 `api.github.com` 的 `asset_api_url`（带 `Authorization: Bearer <GITHUB_PAT>` + `Accept: application/octet-stream`，**禁用自动跟随重定向**），约 `0.5s` 拿到 `302 Location`（指向 `release-assets.githubusercontent.com` / Azure Blob 的临时签名 URL）。
 2. **去掉 `Authorization` 头**（Azure Blob 带 GitHub Token 会报 `400/403`），强制 `HTTP/1.1` + IPv4，用 **4 并发 `Range` 分片下载**并按分片单独重试。
    - 国内服务器实测 `1.53 MB` MSI：单线程 30s 超时 → **4 并发 `Range` 16.59s 完整下完 + SHA256 校验通过**。
-
-下载校验完 `sha256` 后，调用后端现有的 `QiniuStorage::uploadFile($localPath, "installers/{$softwareId}/{$fileName}", 'archive')`（`buildPrefixKey` 会自动补上 `archive/{YYYY}/` 前缀，并上传到当前活跃空间 `gzwmdy1`），把返回的 `$uploadInfo['url']` 写入 `software_info.installation_package_url` 并将 `installation_package_status` 置为 `2`。
+3. 校验完 `sha256` 后直接**落盘到服务器静态目录**（例如 `public/uploads/installers/{YYYY}/{MM}/{file_name}`，**不进 git**、避免部署覆盖），把 `https://你的域名/uploads/installers/{YYYY}/{MM}/{file_name}` 写入 `software_info.installation_package_url` 并置 `installation_package_status = 2`。
+4. **容量与清理策略**：单个 MSI 约 `1.5 MB`，100 个也仅 `150 MB`；加一条定时清理（例如删除 90 天前的 `.msi`，并顺手将对应记录状态重置为 `0` 以便需要时按 `id` 重新打包）。
 
 前端工作台点击「下载安装包」时会自动按 URL 后缀保存为 `${software_name}安装包.msi`，无需改动前端。
 
@@ -294,12 +294,11 @@ public function POST_installationPackageStatusEditAction()
 
 ### 2. 新增免登录回调控制器：`application/modules/Home/controllers/Pake.php`
 
-注意：继承 `BaseController`（不走登录态校验），用 `file_get_contents('php://input')` 验签，下载 Release 产物后通过现有 `QiniuStorage::uploadFile` 上传至活跃空间 `gzwmdy1`。
+注意：继承 `BaseController`（不走登录态校验），用 `file_get_contents('php://input')` 验签，4 并发 `Range` 下载 Release 产物并校验 `SHA256` 后，直接落盘到服务器 `public/uploads/installers/`（零七牛云费用）。
 
 ```php
 <?php
 
-use extend\QiniuStorage;
 use think\Db;
 
 class PakeController extends BaseController
@@ -377,18 +376,33 @@ class PakeController extends BaseController
                 throw new \Exception('MSI SHA256 校验不一致');
             }
 
-            // 交由 QiniuStorage 自动加上 archive/{YYYY}/ 前缀，上传到活跃空间 gzwmdy1
-            $uploadInfo = QiniuStorage::uploadFile($tmpFile, "installers/{$softwareId}/{$fileName}", 'archive');
+            // 直接落盘到服务器静态目录（零七牛云费用，建议将该目录加入 .gitignore 且确保 Nginx 可直接下载）
+            $subDir   = 'uploads/installers/' . date('Y/m');
+            $baseDir  = rtrim(getenv('PAKE_LOCAL_DIR') ?: (APP_PATH . '/public'), '/');
+            $saveDir  = $baseDir . '/' . $subDir;
+            if (!is_dir($saveDir) && !mkdir($saveDir, 0755, true) && !is_dir($saveDir)) {
+                throw new \Exception("无法创建保存目录: {$saveDir}");
+            }
+            $savePath = $saveDir . '/' . $fileName;
+            if (!@rename($tmpFile, $savePath)) {
+                if (!@copy($tmpFile, $savePath)) {
+                    throw new \Exception("保存 MSI 到目录失败: {$savePath}");
+                }
+                @unlink($tmpFile);
+            }
+
+            $baseUrl   = rtrim(getenv('PAKE_PUBLIC_BASE_URL') ?: 'https://www.gzwmdy.cn', '/');
+            $publicUrl = $baseUrl . '/' . $subDir . '/' . $fileName;
 
             Db::name('software_info')
                 ->where('id', $softwareId)
                 ->update([
-                    'installation_package_url'    => $uploadInfo['url'],
+                    'installation_package_url'    => $publicUrl,
                     'installation_package_status' => 2,
                 ]);
 
             if (!function_exists('fastcgi_finish_request')) {
-                $this->success('成功', ['url' => $uploadInfo['url']]);
+                $this->success('成功', ['url' => $publicUrl]);
             }
         } catch (\Exception $e) {
             Db::name('software_info')
@@ -563,6 +577,18 @@ class PakeController extends BaseController
     }
 }
 ```
+
+### 3. 定时清理旧安装包（示例：保留 90 天，需要时按 `id` 重打）
+
+- 每个 `.msi` 仅约 `1.5 MB`，100 个也只占 `150 MB`；按月分目录保存（`uploads/installers/YYYY/MM/`），建议加入 `.gitignore`，防止部署覆盖。
+- 定时任务（Crontab）清理 90 天前的物理文件时，同步将对应 `software_info` 记录的 `installation_package_status` 置为 `0`、`installation_package_url` 清空，这样前端按钮会自动恢复为「申请安装包」，随时可按 `id` 重新生成：
+
+```bash
+# 示例：每月 1 号清理 90 天前的 MSI 文件（先用 ls 核对路径，再改为 -delete）
+0 3 1 * * find /你的项目路径/public/uploads/installers -type f -name "*.msi" -mtime +90 -delete
+```
+
+> 若同时想让数据库状态自动回滚为 `0`，建议写一个小的 PHP CLI 定时脚本：扫出文件已不存在或超期的 `installation_package_status = 2` 记录，删除磁盘文件并更新 `installation_package_status = 0, installation_package_url = ''`。
 
 ---
 
