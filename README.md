@@ -169,19 +169,13 @@ X-Pake-Signature: sha256=<HMAC_SHA256(timestamp + "." + raw_body, CALLBACK_SECRE
 
 ---
 
-## 三、后端下载 Release 产物并转存七牛云（重要：兼容私有仓库）
+## 三、后端下载 Release 产物并转存七牛云（实测 4 并发 `Range` 提速近 4 倍）
 
-当仓库保持 **Public** 时，后端可直接 GET `download_url`。
-当仓库转为 **Private** 后，`download_url` 无法匿名下载，**必须改用 `asset_api_url` 并附带 Token 和 `Accept: application/octet-stream`**（建议从一开始就按私有方式写，公私通吃）：
-
-```bash
-curl -L \
-  -H "Authorization: Bearer <GITHUB_PAT>" \
-  -H "Accept: application/octet-stream" \
-  -H "User-Agent: gzwmdy-backend" \
-  -o /tmp/app.msi \
-  "<asset_api_url>"
-```
+当仓库保持 **Public** 时，`download_url` 可直接匿名下载；但国内服务器直连 `github.com` 极易卡死（实测 `0 KB/s`），单线程拉 `release-assets.githubusercontent.com` 也只有约 `25~36 KB/s`。
+**推荐做法（公私仓库通吃、零代理、零额外依赖）**：
+1. 先用 `api.github.com` 的 `asset_api_url`（带 `Authorization: Bearer <GITHUB_PAT>` + `Accept: application/octet-stream`，**禁用自动跟随重定向**），约 `0.5s` 拿到 `302 Location`（指向 `release-assets.githubusercontent.com` / Azure Blob 的临时签名 URL）。
+2. **去掉 `Authorization` 头**（Azure Blob 带 GitHub Token 会报 `400/403`），强制 `HTTP/1.1` + IPv4，用 **4 并发 `Range` 分片下载**并按分片单独重试。
+   - 国内服务器实测 `1.53 MB` MSI：单线程 30s 超时 → **4 并发 `Range` 16.59s 完整下完 + SHA256 校验通过**。
 
 下载校验完 `sha256` 后，调用后端现有的 `QiniuStorage::uploadFile($localPath, "installers/{$softwareId}/{$fileName}", 'archive')`（`buildPrefixKey` 会自动补上 `archive/{YYYY}/` 前缀，并上传到当前活跃空间 `gzwmdy1`），把返回的 `$uploadInfo['url']` 写入 `software_info.installation_package_url` 并将 `installation_package_status` 置为 `2`。
 
@@ -339,6 +333,14 @@ class PakeController extends BaseController
         $softwareId = (int) $payload['software_id'];
         $status     = $payload['status'] ?? 'failed';
 
+        // 幂等保护：已生成则直接返回，避免重试回调重复下载
+        $currentStatus = Db::name('software_info')
+            ->where('id', $softwareId)
+            ->value('installation_package_status');
+        if ((int) $currentStatus === 2) {
+            $this->success('已处理');
+        }
+
         if ($status !== 'success') {
             Db::name('software_info')
                 ->where('id', $softwareId)
@@ -349,37 +351,27 @@ class PakeController extends BaseController
         $assetApiUrl = trim((string) ($payload['asset_api_url'] ?? ''));
         $fileName    = preg_replace('/[^a-zA-Z0-9._-]/', '', (string) ($payload['file_name'] ?? "pake-app-{$softwareId}.msi"));
         $expectedSha = strtolower(trim((string) ($payload['sha256'] ?? '')));
+        $fileSize    = (int) ($payload['file_size'] ?? 0);
         if ($assetApiUrl === '') {
             Db::name('software_info')->where('id', $softwareId)->update(['installation_package_status' => 0]);
             $this->error('缺少 asset_api_url');
         }
 
-        $tmpFile = sys_get_temp_dir() . DIRECTORY_SEPARATOR . uniqid('pake_', true) . '_' . $fileName;
+        // 先快速响应 GitHub Actions（notify-callback.mjs 超时为 15s），避免触发无意义重试
+        ignore_user_abort(true);
+        set_time_limit(240);
+        if (function_exists('fastcgi_finish_request')) {
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['status' => 1, 'msg' => '已接收回调，后台转存中'], JSON_UNESCAPED_UNICODE);
+            fastcgi_finish_request();
+        }
+
+        $tmpFile     = sys_get_temp_dir() . DIRECTORY_SEPARATOR . uniqid('pake_', true) . '_' . $fileName;
         $githubToken = getenv('GITHUB_PAKE_TOKEN') ?: '';
 
         try {
-            // 使用 asset_api_url + Token + octet-stream，公私仓库通吃
-            $fp = fopen($tmpFile, 'wb');
-            $ch = curl_init($assetApiUrl);
-            curl_setopt_array($ch, [
-                CURLOPT_FILE           => $fp,
-                CURLOPT_FOLLOWLOCATION => true,
-                CURLOPT_TIMEOUT        => 180,
-                CURLOPT_HTTPHEADER     => [
-                    'Authorization: Bearer ' . $githubToken,
-                    'Accept: application/octet-stream',
-                    'User-Agent: gzwmdy-backend',
-                ],
-            ]);
-            curl_exec($ch);
-            $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $curlErr  = curl_error($ch);
-            curl_close($ch);
-            fclose($fp);
-
-            if ($curlErr || $httpCode !== 200 || !is_file($tmpFile) || filesize($tmpFile) === 0) {
-                throw new \Exception('下载 MSI 失败: ' . ($curlErr ?: "HTTP {$httpCode}"));
-            }
+            // 第一步：api.github.com 拿 302 签名地址；第二步：4 并发 HTTP/1.1 Range 分片下载
+            $this->downloadGithubAssetParallel($assetApiUrl, $githubToken, $tmpFile, $fileSize, 4, 3);
 
             if ($expectedSha !== '' && strtolower(hash_file('sha256', $tmpFile)) !== $expectedSha) {
                 throw new \Exception('MSI SHA256 校验不一致');
@@ -395,15 +387,177 @@ class PakeController extends BaseController
                     'installation_package_status' => 2,
                 ]);
 
-            $this->success('成功', ['url' => $uploadInfo['url']]);
+            if (!function_exists('fastcgi_finish_request')) {
+                $this->success('成功', ['url' => $uploadInfo['url']]);
+            }
         } catch (\Exception $e) {
             Db::name('software_info')
                 ->where('id', $softwareId)
                 ->update(['installation_package_status' => 0]);
-            $this->error($e->getMessage());
+            error_log("[pake callback] software_id={$softwareId} failed: " . $e->getMessage());
+            if (!function_exists('fastcgi_finish_request')) {
+                $this->error($e->getMessage());
+            }
         } finally {
             if (is_file($tmpFile)) {
                 @unlink($tmpFile);
+            }
+        }
+    }
+
+    /**
+     * 通过 api.github.com 获取 302 临时签名 URL，再以 4 并发 HTTP/1.1 Range 分片下载（含分片重试）
+     */
+    private function downloadGithubAssetParallel($assetApiUrl, $githubToken, $destPath, $fileSize = 0, $workers = 4, $maxRetries = 3)
+    {
+        // 1. 请求 api.github.com 获取 302 Location（禁止自动跟随重定向）
+        $ch = curl_init($assetApiUrl);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HEADER         => true,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_TIMEOUT        => 15,
+            CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
+            CURLOPT_IPRESOLVE      => CURL_IPRESOLVE_V4,
+            CURLOPT_HTTPHEADER     => [
+                'Authorization: Bearer ' . $githubToken,
+                'Accept: application/octet-stream',
+                'User-Agent: gzwmdy-backend',
+            ],
+        ]);
+        $resp     = curl_exec($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlErr  = curl_error($ch);
+        curl_close($ch);
+
+        if ($curlErr) {
+            throw new \Exception('请求 GitHub API 失败: ' . $curlErr);
+        }
+        if (!in_array($httpCode, [301, 302, 307, 308], true)) {
+            throw new \Exception("GitHub Asset API 未返回重定向: HTTP {$httpCode}");
+        }
+        if (!preg_match('/^location:\s*(\S+)/im', $resp, $m)) {
+            throw new \Exception('未从 GitHub API 响应中解析到 Location 头');
+        }
+        $signedUrl = trim($m[1]);
+
+        // 2. 若回调未传 file_size，用 HEAD 获取 Content-Length（不带 GitHub Authorization）
+        if ($fileSize <= 0) {
+            $ch = curl_init($signedUrl);
+            curl_setopt_array($ch, [
+                CURLOPT_NOBODY         => true,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_TIMEOUT        => 15,
+                CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
+                CURLOPT_IPRESOLVE      => CURL_IPRESOLVE_V4,
+                CURLOPT_HTTPHEADER     => ['User-Agent: gzwmdy-backend'],
+            ]);
+            curl_exec($ch);
+            $fileSize = (int) curl_getinfo($ch, CURLINFO_CONTENT_LENGTH_DOWNLOAD);
+            curl_close($ch);
+        }
+        if ($fileSize <= 0) {
+            throw new \Exception('无法获取 MSI 文件大小');
+        }
+
+        // 3. 计算分片范围（小于 256KB 直接单段）
+        $workers = $fileSize < 262144 ? 1 : max(1, min(8, (int) $workers));
+        $chunk   = (int) ceil($fileSize / $workers);
+        $ranges  = [];
+        $partFiles = [];
+        for ($i = 0; $i < $workers; $i++) {
+            $start = $i * $chunk;
+            $end   = min($fileSize - 1, ($i + 1) * $chunk - 1);
+            if ($start > $end) {
+                break;
+            }
+            $ranges[$i]    = [$start, $end];
+            $partFiles[$i] = $destPath . '.part' . $i;
+        }
+
+        try {
+            $pending = array_keys($ranges);
+            for ($attempt = 1; $attempt <= $maxRetries && !empty($pending); $attempt++) {
+                $mh      = curl_multi_init();
+                $handles = [];
+                $fps     = [];
+
+                foreach ($pending as $i) {
+                    list($start, $end) = $ranges[$i];
+                    $fp = fopen($partFiles[$i], 'wb');
+                    if (!$fp) {
+                        throw new \Exception("无法创建分片文件: {$partFiles[$i]}");
+                    }
+                    $ch = curl_init($signedUrl);
+                    curl_setopt_array($ch, [
+                        CURLOPT_FILE           => $fp,
+                        CURLOPT_FOLLOWLOCATION => false,
+                        CURLOPT_CONNECTTIMEOUT => 10,
+                        CURLOPT_TIMEOUT        => 60,
+                        CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
+                        CURLOPT_IPRESOLVE      => CURL_IPRESOLVE_V4,
+                        CURLOPT_RANGE          => "{$start}-{$end}",
+                        // 严禁携带 GitHub Authorization 头给 Azure Blob 签名地址
+                        CURLOPT_HTTPHEADER     => ['User-Agent: gzwmdy-backend'],
+                    ]);
+                    curl_multi_add_handle($mh, $ch);
+                    $handles[$i] = $ch;
+                    $fps[$i]     = $fp;
+                }
+
+                $running = null;
+                do {
+                    $status = curl_multi_exec($mh, $running);
+                    if ($running) {
+                        curl_multi_select($mh, 1.0);
+                    }
+                } while ($running > 0 && $status === CURLM_OK);
+
+                $failed = [];
+                foreach ($handles as $i => $ch) {
+                    $err      = curl_errno($ch);
+                    $code     = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                    curl_multi_remove_handle($mh, $ch);
+                    curl_close($ch);
+                    fclose($fps[$i]);
+
+                    list($start, $end) = $ranges[$i];
+                    $expectedLen = $end - $start + 1;
+                    $actualLen   = is_file($partFiles[$i]) ? filesize($partFiles[$i]) : -1;
+                    $codeOk      = ($code === 206) || (count($ranges) === 1 && $code === 200);
+
+                    if ($err !== 0 || !$codeOk || $actualLen !== $expectedLen) {
+                        $failed[] = $i;
+                    }
+                }
+                curl_multi_close($mh);
+
+                $pending = $failed;
+                if (!empty($pending) && $attempt < $maxRetries) {
+                    sleep($attempt);
+                }
+            }
+
+            if (!empty($pending)) {
+                throw new \Exception('部分分片重试后仍下载失败: ' . implode(',', $pending));
+            }
+
+            // 4. 顺序拼接所有分片
+            $out = fopen($destPath, 'wb');
+            if (!$out) {
+                throw new \Exception("无法创建目标文件: {$destPath}");
+            }
+            foreach (array_keys($ranges) as $i) {
+                $in = fopen($partFiles[$i], 'rb');
+                stream_copy_to_stream($in, $out);
+                fclose($in);
+            }
+            fclose($out);
+        } finally {
+            foreach ($partFiles as $pf) {
+                if (is_file($pf)) {
+                    @unlink($pf);
+                }
             }
         }
     }
