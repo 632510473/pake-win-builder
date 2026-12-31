@@ -183,13 +183,236 @@ curl -L \
   "<asset_api_url>"
 ```
 
-下载校验完 `sha256`（可选）后，调用后端现有的 `QiniuStorage::uploadFile($localPath, "archive/installers/{$softwareId}/{$fileName}", 'archive')`，把返回的七牛云 HTTPS 地址写入 `software_info.installation_package_url` 并将 `installation_package_status` 置为 `2`。
+下载校验完 `sha256` 后，调用后端现有的 `QiniuStorage::uploadFile($localPath, "installers/{$softwareId}/{$fileName}", 'archive')`（`buildPrefixKey` 会自动补上 `archive/{YYYY}/` 前缀，并上传到当前活跃空间 `gzwmdy1`），把返回的 `$uploadInfo['url']` 写入 `software_info.installation_package_url` 并将 `installation_package_status` 置为 `2`。
 
 前端工作台点击「下载安装包」时会自动按 URL 后缀保存为 `${software_name}安装包.msi`，无需改动前端。
 
 ---
 
-## 四、转私有仓库清单（推荐正式上线前操作）
+## 四、后端 PHP 接入参考（Yaf + ThinkPHP5 Db）
+
+> 以下代码按当前后端规范整理，**不会自动修改后端仓库**，请由你自行合并到后端项目中。
+
+### 1. 改造 `GeneratesoftController::POST_installationPackageStatusEditAction()`
+
+关键点：
+- 兼容历史数据：优先取 `software_info.url`（新数据为 `https://vip.gzwmdy.cn/#/login/{md5(fl_id)}`）；若为空且存在 `fl_id`，回退为 `https://vip.gzwmdy.cn/#/login/{fl_id}`。
+- 用 `where('installation_package_status', 0)` 防并发重复点击。
+- 调用 GitHub `workflow_dispatch` 返回非 `204` 时，立即把状态回滚为 `0`。
+
+```php
+public function POST_installationPackageStatusEditAction()
+{
+    $validate = new Validate([
+        'id' => 'require|number',
+    ]);
+    $validate->message([
+        'id.require' => '请输入软件id!',
+    ]);
+
+    $request = $this->request;
+    $method = $request->getMethod();
+    $data = $GLOBALS['_' . $method];
+    if (!$validate->check($data)) {
+        $this->error($validate->getError());
+    }
+
+    $id = (int) $data['id'];
+    $info = Db::name('software_info')
+        ->where('id', $id)
+        ->field('id,software_name,version_number,copyright_owner,url,fl_id,installation_package_status')
+        ->find();
+
+    if (empty($info)) {
+        $this->error('未找到该软件记录');
+    }
+    if ((int) $info['installation_package_status'] === 1) {
+        $this->error('申请中,请耐心等候');
+    }
+    if ((int) $info['installation_package_status'] === 2) {
+        $this->error('已经申请过了');
+    }
+
+    // 兼容历史明文 fl_id 与现网 md5(fl_id) 两种链接
+    $targetUrl = trim((string) ($info['url'] ?? ''));
+    if ($targetUrl === '' && !empty($info['fl_id'])) {
+        $targetUrl = 'https://vip.gzwmdy.cn/#/login/' . $info['fl_id'];
+    }
+    if ($targetUrl === '') {
+        $this->error('请先生成软件访问链接后再申请安装包');
+    }
+
+    // 原子抢占状态 0 -> 1
+    $affected = Db::name('software_info')
+        ->where('id', $id)
+        ->where('installation_package_status', 0)
+        ->update(['installation_package_status' => 1]);
+    if (!$affected) {
+        $this->error('申请中,请耐心等候');
+    }
+
+    // 建议将 token 放到配置/环境变量，勿硬编码提交到公开仓库
+    $githubToken = getenv('GITHUB_PAKE_TOKEN') ?: '';
+    $dispatchUrl = 'https://api.github.com/repos/632510473/pake-win-builder/actions/workflows/build-msi.yml/dispatches';
+    $payload = [
+        'ref' => 'main',
+        'inputs' => [
+            'software_id'   => (string) $info['id'],
+            'software_name' => (string) $info['software_name'],
+            'target_url'    => $targetUrl,
+            'version'       => (string) ($info['version_number'] ?: 'V1.0'),
+            'publisher'     => (string) ($info['copyright_owner'] ?: 'gzwmdy'),
+            'callback_url'  => 'https://www.gzwmdy.cn/home/pake/callback',
+            'icon_url'      => '',
+        ],
+    ];
+
+    $ch = curl_init($dispatchUrl);
+    curl_setopt_array($ch, [
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => json_encode($payload, JSON_UNESCAPED_UNICODE),
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 10,
+        CURLOPT_HTTPHEADER     => [
+            'Authorization: Bearer ' . $githubToken,
+            'Accept: application/vnd.github+json',
+            'X-GitHub-Api-Version: 2022-11-28',
+            'User-Agent: gzwmdy-backend',
+            'Content-Type: application/json',
+        ],
+    ]);
+    $respBody = curl_exec($ch);
+    $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $curlErr  = curl_error($ch);
+    curl_close($ch);
+
+    if ($httpCode !== 204) {
+        // 触发失败，立即回滚状态允许前端重新申请
+        Db::name('software_info')
+            ->where('id', $id)
+            ->update(['installation_package_status' => 0]);
+        $this->error('触发打包失败: ' . ($curlErr ?: "HTTP {$httpCode} {$respBody}"));
+    }
+
+    $this->success('已提交打包任务，预计 2~3 分钟生成', 1);
+}
+```
+
+### 2. 新增免登录回调控制器：`application/modules/Home/controllers/Pake.php`
+
+注意：继承 `BaseController`（不走登录态校验），用 `file_get_contents('php://input')` 验签，下载 Release 产物后通过现有 `QiniuStorage::uploadFile` 上传至活跃空间 `gzwmdy1`。
+
+```php
+<?php
+
+use extend\QiniuStorage;
+use think\Db;
+
+class PakeController extends BaseController
+{
+    public function POST_callbackAction()
+    {
+        $rawBody   = file_get_contents('php://input');
+        $timestamp = $_SERVER['HTTP_X_PAKE_TIMESTAMP'] ?? '';
+        $signature = $_SERVER['HTTP_X_PAKE_SIGNATURE'] ?? '';
+        $secret    = getenv('PAKE_CALLBACK_SECRET') ?: '';
+
+        // 正式上线建议强制要求配置 $secret 并启用验签
+        if ($secret !== '') {
+            if ($timestamp === '' || abs(time() - (int) $timestamp) > 300) {
+                http_response_code(403);
+                $this->error('回调时间戳无效');
+            }
+            $expected = 'sha256=' . hash_hmac('sha256', $timestamp . '.' . $rawBody, $secret);
+            if (!hash_equals($expected, $signature)) {
+                http_response_code(403);
+                $this->error('回调签名校验失败');
+            }
+        }
+
+        $payload = json_decode($rawBody, true);
+        if (!is_array($payload) || empty($payload['software_id'])) {
+            http_response_code(400);
+            $this->error('无效的回调参数');
+        }
+
+        $softwareId = (int) $payload['software_id'];
+        $status     = $payload['status'] ?? 'failed';
+
+        if ($status !== 'success') {
+            Db::name('software_info')
+                ->where('id', $softwareId)
+                ->update(['installation_package_status' => 0]);
+            $this->success('已记录失败并回滚状态');
+        }
+
+        $assetApiUrl = trim((string) ($payload['asset_api_url'] ?? ''));
+        $fileName    = preg_replace('/[^a-zA-Z0-9._-]/', '', (string) ($payload['file_name'] ?? "pake-app-{$softwareId}.msi"));
+        $expectedSha = strtolower(trim((string) ($payload['sha256'] ?? '')));
+        if ($assetApiUrl === '') {
+            Db::name('software_info')->where('id', $softwareId)->update(['installation_package_status' => 0]);
+            $this->error('缺少 asset_api_url');
+        }
+
+        $tmpFile = sys_get_temp_dir() . DIRECTORY_SEPARATOR . uniqid('pake_', true) . '_' . $fileName;
+        $githubToken = getenv('GITHUB_PAKE_TOKEN') ?: '';
+
+        try {
+            // 使用 asset_api_url + Token + octet-stream，公私仓库通吃
+            $fp = fopen($tmpFile, 'wb');
+            $ch = curl_init($assetApiUrl);
+            curl_setopt_array($ch, [
+                CURLOPT_FILE           => $fp,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_TIMEOUT        => 180,
+                CURLOPT_HTTPHEADER     => [
+                    'Authorization: Bearer ' . $githubToken,
+                    'Accept: application/octet-stream',
+                    'User-Agent: gzwmdy-backend',
+                ],
+            ]);
+            curl_exec($ch);
+            $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlErr  = curl_error($ch);
+            curl_close($ch);
+            fclose($fp);
+
+            if ($curlErr || $httpCode !== 200 || !is_file($tmpFile) || filesize($tmpFile) === 0) {
+                throw new \Exception('下载 MSI 失败: ' . ($curlErr ?: "HTTP {$httpCode}"));
+            }
+
+            if ($expectedSha !== '' && strtolower(hash_file('sha256', $tmpFile)) !== $expectedSha) {
+                throw new \Exception('MSI SHA256 校验不一致');
+            }
+
+            // 交由 QiniuStorage 自动加上 archive/{YYYY}/ 前缀，上传到活跃空间 gzwmdy1
+            $uploadInfo = QiniuStorage::uploadFile($tmpFile, "installers/{$softwareId}/{$fileName}", 'archive');
+
+            Db::name('software_info')
+                ->where('id', $softwareId)
+                ->update([
+                    'installation_package_url'    => $uploadInfo['url'],
+                    'installation_package_status' => 2,
+                ]);
+
+            $this->success('成功', ['url' => $uploadInfo['url']]);
+        } catch (\Exception $e) {
+            Db::name('software_info')
+                ->where('id', $softwareId)
+                ->update(['installation_package_status' => 0]);
+            $this->error($e->getMessage());
+        } finally {
+            if (is_file($tmpFile)) {
+                @unlink($tmpFile);
+            }
+        }
+    }
+}
+```
+
+---
+
+## 五、转私有仓库清单（推荐正式上线前操作）
 
 由仓库所有者（`632510473`）在 GitHub 网页操作：
 
